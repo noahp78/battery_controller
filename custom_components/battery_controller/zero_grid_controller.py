@@ -276,7 +276,9 @@ class ZeroGridController:
         )
 
         # Apply deadband
-        final_target_w = self.apply_deadband(raw_target_w)
+        final_target_w = self._apply_soc_limits(
+            self.apply_deadband(raw_target_w), current_soc_kwh
+        )
 
         # Update last target for next deadband calculation
         self._last_target_w = final_target_w
