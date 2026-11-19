@@ -85,6 +85,7 @@ nav:
   - Getting started:
       - Installation: installation.md
       - Configuration reference: configuration.md
+      - External load forecasts: external-load-forecasts.md
   - Running it:
       - Control modes: control-modes.md
       - Connecting your inverter: inverter-control.md

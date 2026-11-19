@@ -721,6 +721,8 @@ def optimize_battery_schedule(
     pv_dc_forecast: list[float] | None = None,  # kW (DC-coupled PV)
     charge_eff_curve_override: EfficiencyCurve | None = None,
     discharge_eff_curve_override: EfficiencyCurve | None = None,
+    external_peak_load_kw: list[float] | None = None,
+    external_policies: list[str] | None = None,
 ) -> OptimizationResult:
     """Optimize battery schedule using dynamic programming.
 
@@ -751,6 +753,9 @@ def optimize_battery_schedule(
             points may exceed 1.0 after calibration scaling, which is safe
             because they never enter the cost model).
 
+        external_peak_load_kw: Peak physical load per step for grid headroom.
+        external_policies: Explicit AC action policy per step.
+
     Returns:
         OptimizationResult with optimal schedule
     """
@@ -765,6 +770,28 @@ def optimize_battery_schedule(
     n_steps = min(len(price_forecast), len(pv_forecast), len(consumption_forecast))
     if n_steps == 0:
         return _empty_result(battery_config, current_soc_kwh)
+
+    # Prices use mean physical energy. Reserve AC charging headroom for
+    # short external peaks and disallow actions during priority windows.
+    charge_caps_w = []
+    discharge_blocked = []
+    for step in range(n_steps):
+        step_policy = external_policies[step] if external_policies else "allow"
+        peak_kw = (
+            external_peak_load_kw[step]
+            if external_peak_load_kw
+            else consumption_forecast[step]
+        )
+        charge_caps_w.append(
+            0.0
+            if step_policy == "suspend"
+            else grid_cap_charge_limit_w(
+                battery_config.max_grid_power_kw,
+                peak_kw * 1000,
+                pv_forecast[step] * 1000,
+            )
+        )
+        discharge_blocked.append(step_policy in ("no_discharge", "suspend"))
 
     # Normalise step_durations_hours to exactly n_steps entries.
     if not step_durations_hours:
@@ -1043,9 +1070,7 @@ def optimize_battery_schedule(
         # Largest AC charge setpoint that keeps grid import within the physical
         # connection (inf when no cap is configured). Applied to the action set
         # rather than to the cost — see grid_cap_charge_limit_w().
-        step_charge_cap_w = grid_cap_charge_limit_w(
-            battery_config.max_grid_power_kw, consumption_w, pv_w
-        )
+        step_charge_cap_w = charge_caps_w[t]
         # Passive DC charge per action, before the SoC headroom is applied: it
         # depends on the action only through the charge-power budget the AC
         # setpoint leaves over, so it is the same for every SoC state. Hoisting
@@ -1126,7 +1151,7 @@ def optimize_battery_schedule(
             # Charging is bounded by the battery (SoC-dependent derating) and by
             # the grid connection; whichever binds first wins.
             max_chg_w = min(soc_max_charge_w[s_idx], step_charge_cap_w)
-            max_dis_w = soc_max_discharge_w[s_idx]
+            max_dis_w = 0.0 if discharge_blocked[t] else soc_max_discharge_w[s_idx]
 
             for a_idx, action_w in enumerate(actions):
                 # SoC transition: action_w is the explicit AC setpoint. For
@@ -1299,14 +1324,16 @@ def optimize_battery_schedule(
         # Same two bounds as the backward pass: battery derating and the grid
         # connection. Keeping them identical is what makes the forward pass
         # re-evaluate the very action set the V-table was built from.
-        step_charge_cap_w = grid_cap_charge_limit_w(
-            battery_config.max_grid_power_kw, consumption_w, pv_w
-        )
+        step_charge_cap_w = charge_caps_w[t]
         max_chg_w = min(
             battery_config.max_charge_at_soc(current_soc / 1000) * 1000,
             step_charge_cap_w,
         )
-        max_dis_w = battery_config.max_discharge_at_soc(current_soc / 1000) * 1000
+        max_dis_w = (
+            0.0
+            if discharge_blocked[t]
+            else battery_config.max_discharge_at_soc(current_soc / 1000) * 1000
+        )
 
         best_cost = INF
         best_action = 0.0
@@ -1447,6 +1474,7 @@ def optimize_battery_schedule(
     # and is evaluated at a snapped SoC state, while total_cost is real money
     # for the continuous-SoC schedule actually returned.
     raw_power_schedule_kw = list(power_schedule_kw)
+    raw_mode_schedule = list(mode_schedule)
     raw_soc_schedule_kwh = list(soc_schedule_kwh)
 
     # Oscillation filter window: at least 2 h, but scale with battery size so
@@ -1577,6 +1605,17 @@ def optimize_battery_schedule(
         max_charge_power_kw=battery_config.max_charge_power_kw,
         soc_schedule_kwh=soc_schedule_kwh,
     )
+
+    if external_policies or external_peak_load_kw:
+        # Keep constrained action sets intact even if a smoothing filter starts
+        # moving power between time steps in a later upstream version.
+        if any(
+            power * 1000 > charge_caps_w[t] + 1e-6 or power < 0 and discharge_blocked[t]
+            for t, power in enumerate(power_schedule_kw)
+        ):
+            power_schedule_kw = raw_power_schedule_kw
+            mode_schedule = raw_mode_schedule
+            soc_schedule_kwh = raw_soc_schedule_kwh
 
     # Shadow price: marginal value of 1 kWh stored at t=0, current SoC.
     # Computed after post-processing filters so it is consistent with the

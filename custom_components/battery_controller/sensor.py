@@ -14,7 +14,7 @@ from homeassistant.components.sensor import (
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers import device_registry as dr
-from homeassistant.const import PERCENTAGE, EntityCategory
+from homeassistant.const import PERCENTAGE, EntityCategory, UnitOfPower
 from homeassistant.helpers.device_registry import DeviceInfo
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
@@ -29,6 +29,7 @@ from .const import (
     PV_SUBENTRY_TYPE,
 )
 from .coordinator import ForecastCoordinator, OptimizationCoordinator
+from .external_loads import EXTERNAL_LOAD_SUBENTRY_TYPE, LoadPlan
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -81,6 +82,14 @@ async def async_setup_entry(
             ),
         ]
     )
+
+    if any(
+        item.subentry_type == EXTERNAL_LOAD_SUBENTRY_TYPE
+        for item in entry.subentries.values()
+    ):
+        async_add_entities(
+            [CombinedLoadForecastSensor(optimization_coordinator, device, entry)]
+        )
 
     # Per-battery subentry sensors — each call associates entities with that subentry
     for subentry in entry.subentries.values():
@@ -338,6 +347,58 @@ class BatteryScheduleSensor(BatteryControllerSensor):
                 :cap
             ]
         return attrs
+
+
+class CombinedLoadForecastSensor(BatteryControllerSensor):
+    """Publish the baseline, applied provider contributions and optimizer limits."""
+
+    _key = "external_load_forecast"
+    _attr_translation_key = "external_load_forecast"
+    _attr_device_class = SensorDeviceClass.POWER
+    _attr_native_unit_of_measurement = UnitOfPower.KILO_WATT
+    _unrecorded_attributes = frozenset(
+        {
+            "step_start_times_iso",
+            "baseline_kw",
+            "combined_kw",
+            "peak_kw",
+            "providers",
+            "decision_context",
+        }
+    )
+
+    def _plan(self) -> LoadPlan | None:
+        data = self.coordinator.data or {}
+        return cast("LoadPlan | None", data.get("external_load_plan"))
+
+    @property
+    def native_value(self) -> float | None:
+        plan = self._plan()
+        return round(plan.total_kw[0], 3) if plan and plan.total_kw else None
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        plan = self._plan()
+        if plan is None:
+            return {}
+        cap = BatteryScheduleSensor._MAX_SCHEDULE_STEPS
+        data = self.coordinator.data or {}
+        providers = {
+            key: {
+                **provider,
+                "applied_kw": provider["applied_kw"][:cap],
+                "forecast_kw": provider["forecast_kw"][:cap],
+            }
+            for key, provider in plan.providers.items()
+        }
+        return {
+            "step_start_times_iso": data.get("step_start_times_iso", [])[:cap],
+            "baseline_kw": [round(power, 3) for power in plan.baseline_kw[:cap]],
+            "combined_kw": [round(power, 3) for power in plan.total_kw[:cap]],
+            "peak_kw": [round(power, 3) for power in plan.peak_kw[:cap]],
+            "providers": providers,
+            "decision_context": data.get("external_decision_context", [])[:cap],
+        }
 
 
 class BatterySoCSensor(BatteryControllerSensor):

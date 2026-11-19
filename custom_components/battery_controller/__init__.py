@@ -62,6 +62,12 @@ if TYPE_CHECKING:
 else:
     import voluptuous as vol
 
+from .external_loads import (
+    CONF_EXTERNAL_LOADS,
+    EXTERNAL_LOAD_SUBENTRY_TYPE,
+    LoadProvider,
+)
+
 _LOGGER = logging.getLogger(__name__)
 
 CONFIG_SCHEMA = cv.config_entry_only_config_schema(DOMAIN)
@@ -318,6 +324,11 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         "entry_id": entry.entry_id,
         "pv_arrays": pv_arrays,
         "battery_subentries": battery_subentries,
+        CONF_EXTERNAL_LOADS: [
+            LoadProvider(**dict(subentry.data))
+            for subentry in entry.subentries.values()
+            if subentry.subentry_type == EXTERNAL_LOAD_SUBENTRY_TYPE
+        ],
         CONF_PV_DC_COUPLED: pv_dc_coupled,
         CONF_PV_DC_PEAK_POWER_KWP: pv_dc_total_kwp,
         CONF_MAX_CHARGE_POWER_KW: combined_max_charge_kw,

@@ -2,17 +2,26 @@
 
 from __future__ import annotations
 
+from datetime import timedelta
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlencode
 
 import aiohttp
 from homeassistant import config_entries
 from homeassistant.config_entries import ConfigFlowResult, SubentryFlowResult
-from homeassistant.core import HomeAssistant, callback
+from homeassistant.core import HomeAssistant, callback, valid_entity_id
 from homeassistant.data_entry_flow import section
+from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.selector import selector
+from homeassistant.util import dt as dt_util
 
+from .external_loads import (
+    EXTERNAL_LOAD_SUBENTRY_TYPE,
+    POLICIES,
+    appliance_profile,
+    nonnegative,
+)
 from .const import (
     BATTERY_SUBENTRY_TYPE,
     CONF_BATTERY_ENERGY_CHARGED_SENSOR,
@@ -732,6 +741,159 @@ async def async_migrate_entry(
     return True
 
 
+def _external_load_schema(data: dict[str, Any]) -> vol.Schema:
+    def optional(key: str, default: Any = None) -> vol.Optional:
+        if default is None:
+            return vol.Optional(key, description={"suggested_value": data.get(key)})
+        return vol.Optional(key, default=data.get(key, default))
+
+    def choices(values: list[str]) -> Any:
+        return selector(
+            {"select": {"options": values, "translation_key": "external_load_choices"}}
+        )
+
+    return vol.Schema(
+        {
+            vol.Required(
+                "name", description={"suggested_value": data.get("name")}
+            ): str,
+            vol.Required(
+                "source", description={"suggested_value": data.get("source")}
+            ): selector({"entity": {}}),
+            optional("enabled", True): bool,
+            optional("kind", "sensor"): choices(["sensor", "evcc", "appliance"]),
+            optional("policy", "allow"): choices(list(POLICIES)),
+            optional("expected_kw", 0.0): vol.All(
+                vol.Coerce(float), vol.Range(min=0, max=1000)
+            ),
+            optional("interval_minutes", 15): vol.All(
+                vol.Coerce(int), vol.Range(min=1, max=60)
+            ),
+            optional("max_age_minutes", 120): vol.All(
+                vol.Coerce(int), vol.Range(min=1, max=1440)
+            ),
+            optional("history", "included"): choices(
+                ["included", "excluded", "measured", "estimated", "learned_idle"]
+            ),
+            optional("energy_sensor"): selector(
+                {"entity": {"domain": "sensor", "device_class": "energy"}}
+            ),
+            optional("historical_kw", 0.0): vol.All(
+                vol.Coerce(float), vol.Range(min=0, max=1000)
+            ),
+            optional("adapter"): selector({"object": {}}),
+        }
+    )
+
+
+class ExternalLoadSubentryFlow(config_entries.ConfigSubentryFlow):
+    """Add or reconfigure an external load through the integration settings."""
+
+    def _validate(self, data: dict[str, Any], existing_id: str | None) -> str | None:
+        if (
+            not data["name"].strip()
+            or data.get("history") == "measured"
+            and not data.get("energy_sensor")
+        ):
+            return "invalid_load"
+        source = er.async_get(self.hass).async_get(data["source"])
+        if source is not None and source.platform == DOMAIN:
+            return "invalid_load"
+        adapter = data.get("adapter", {})
+        try:
+            nonnegative(data.get("expected_kw", 0))
+            nonnegative(data.get("historical_kw", 0))
+            if not isinstance(adapter, dict):
+                return "invalid_load"
+            for key, value in adapter.items():
+                if key.endswith("_entity") and (
+                    not isinstance(value, str) or not valid_entity_id(value)
+                ):
+                    return "invalid_load"
+            if data.get("kind") == "evcc" and "loadpoint" in adapter:
+                if type(adapter["loadpoint"]) is not int or adapter["loadpoint"] < 1:
+                    return "invalid_load"
+            if data.get("history") == "learned_idle" and (
+                data.get("kind") != "appliance" or not adapter.get("running_entity")
+            ):
+                return "invalid_load"
+            for key in ("running_states", "idle_states", "finished_states"):
+                if key in adapter and (
+                    not isinstance(adapter[key], list)
+                    or not adapter[key]
+                    or any(not isinstance(item, str) for item in adapter[key])
+                ):
+                    return "invalid_load"
+            if data.get("kind") == "appliance":
+                if ("start_entity" in adapter) != ("end_entity" in adapter):
+                    return "invalid_load"
+                for profile in adapter.get("profiles", {}).values():
+                    number = (
+                        nonnegative(profile["energy_kwh"])
+                        if "energy_kwh" in profile
+                        else None
+                    )
+                    instant = dt_util.utcnow()
+                    appliance_profile(
+                        instant, instant + timedelta(hours=1), profile["phases"], number
+                    )
+        except (AttributeError, KeyError, TypeError, ValueError, OverflowError):
+            return "invalid_load"
+        for sid, subentry in self._get_entry().subentries.items():
+            if (
+                sid == existing_id
+                or subentry.subentry_type != EXTERNAL_LOAD_SUBENTRY_TYPE
+            ):
+                continue
+            other = subentry.data
+            if (
+                other.get("source") == data["source"]
+                and (other.get("adapter") or {}).get("loadpoint")
+                == adapter.get("loadpoint")
+            ) or (
+                data.get("energy_sensor")
+                and other.get("energy_sensor") == data["energy_sensor"]
+            ):
+                return "duplicate_load"
+        return None
+
+    async def async_step_user(
+        self, user_input: dict[str, Any] | None = None
+    ) -> SubentryFlowResult:
+        error = self._validate(user_input, None) if user_input is not None else None
+        if user_input is not None and not error:
+            return self.async_create_entry(
+                title=user_input["name"].strip(), data=user_input
+            )
+        return self.async_show_form(
+            step_id="user",
+            data_schema=_external_load_schema(user_input or {}),
+            errors={"base": error} if error else {},
+        )
+
+    async def async_step_reconfigure(
+        self, user_input: dict[str, Any] | None = None
+    ) -> SubentryFlowResult:
+        subentry = self._get_reconfigure_subentry()
+        error = (
+            self._validate(user_input, subentry.subentry_id)
+            if user_input is not None
+            else None
+        )
+        if user_input is not None and not error:
+            return self.async_update_and_abort(
+                self._get_entry(),
+                subentry,
+                title=user_input["name"].strip(),
+                data=user_input,
+            )
+        return self.async_show_form(
+            step_id="reconfigure",
+            data_schema=_external_load_schema(user_input or dict(subentry.data)),
+            errors={"base": error} if error else {},
+        )
+
+
 class BatteryControllerConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
     """Handle a config flow for Battery Controller."""
 
@@ -746,6 +908,7 @@ class BatteryControllerConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         return {
             BATTERY_SUBENTRY_TYPE: BatteryControllerBatterySubentryFlow,
             PV_SUBENTRY_TYPE: BatteryControllerPVSubentryFlow,
+            EXTERNAL_LOAD_SUBENTRY_TYPE: ExternalLoadSubentryFlow,
         }
 
     async def async_step_user(

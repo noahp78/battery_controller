@@ -106,7 +106,13 @@ from .helpers import (
     state_has_value,
     usable_state,
 )
-from .optimizer import optimize_battery_schedule, OptimizationResult
+from .coordinator_loads import ExternalLoads
+from .external_loads import CONF_EXTERNAL_LOADS, POLICIES, action_context, combine_loads
+from .optimizer import (
+    grid_cap_charge_limit_w,
+    optimize_battery_schedule,
+    OptimizationResult,
+)
 from .zero_grid_controller import create_zero_grid_controller
 
 _LOGGER = logging.getLogger(__name__)
@@ -156,6 +162,12 @@ class OptimizationCoordinator(DataUpdateCoordinator):
         self.weather_coordinator = weather_coordinator
         self.forecast_coordinator = forecast_coordinator
         self.config = config
+        self.external_loads = ExternalLoads(
+            hass,
+            config.get(CONF_EXTERNAL_LOADS, []),
+            self._async_external_refresh,
+        )
+        self._external_policy = "allow"
 
         # Battery subentries: list of (subentry_id, subentry_data_dict)
         self._battery_subentries: list[tuple[str, dict[str, Any]]] = config.get(
@@ -746,6 +758,7 @@ class OptimizationCoordinator(DataUpdateCoordinator):
         self._unsub_forecast = self.forecast_coordinator.async_add_listener(
             _on_forecast_update
         )
+        await self.external_loads.start(_LOGGER)
 
         # Set up real-time zero_grid control via a periodic timer.
         # A timer avoids the double-trigger problem that occurs when multiple
@@ -1065,7 +1078,13 @@ class OptimizationCoordinator(DataUpdateCoordinator):
         # follow_schedule / manual / idle the setpoint comes from the DP schedule
         # or the user, not the live grid, so holding the last setpoint (as before)
         # is correct and safe.
-        if grid_sensor_stale and controller_mode != "zero_grid":
+        external_policy = self._current_external_policy()
+        if (
+            grid_sensor_stale
+            and controller_mode != "zero_grid"
+            and external_policy == "allow"
+            and battery_state.soc_kwh > self.battery_config.min_soc_kwh
+        ):
             _LOGGER.debug(
                 "Grid power sensor stale (>%.0f s); holding %s setpoint",
                 stale_limit_s,
@@ -1098,7 +1117,7 @@ class OptimizationCoordinator(DataUpdateCoordinator):
         # correction that would fix it is exactly the one being refused. One
         # bounded step breaks that, because acting moves the grid, which is what
         # wakes the sensor. If it does not wake, nothing further happens.
-        if grid_sensor_stale:
+        if grid_sensor_stale and external_policy == "allow":
             prev_w = (
                 self.data.get("control_action", {}).get("target_power_w", 0.0)
                 if self.data
@@ -1137,6 +1156,14 @@ class OptimizationCoordinator(DataUpdateCoordinator):
         setpoint_stable = (
             prev_target is not None
             and abs(new_target - prev_target) < SETPOINT_STABLE_THRESHOLD_KW
+            and not (
+                new_target == 0
+                and prev_target != 0
+                and (
+                    external_policy != "allow"
+                    or battery_state.soc_kwh <= self.battery_config.min_soc_kwh
+                )
+            )
         )
 
         if setpoint_stable:
@@ -1428,7 +1455,31 @@ class OptimizationCoordinator(DataUpdateCoordinator):
         rather than at each call site means a new caller cannot forget it.
         """
         self.zero_grid_controller.config.deadband_w = self._hybrid_deadband_w()
-        return self.zero_grid_controller.get_control_action(**kwargs)
+        policy = self._current_external_policy()
+        if policy != "allow":
+            kwargs["min_target_w"] = 0.0
+        if policy == "suspend":
+            kwargs["max_target_w"] = 0.0
+        elif (
+            self.external_loads.has_enabled
+            and (live_grid_w := self._get_realtime_grid_w()) is not None
+        ):
+            kwargs["max_target_w"] = grid_cap_charge_limit_w(
+                self.battery_config.max_grid_power_kw,
+                live_grid_w - kwargs["current_battery_w"],
+                0.0,
+            )
+        action = self.zero_grid_controller.get_control_action(**kwargs)
+        if self.external_loads.providers:
+            action["external_load_policy"] = policy
+        return action
+
+    def _current_external_policy(self) -> str:
+        return max(
+            self._external_policy,
+            self.external_loads.active_policy(),
+            key=POLICIES.index,
+        )
 
     def _resolve_controller_mode(
         self,
@@ -1607,8 +1658,13 @@ class OptimizationCoordinator(DataUpdateCoordinator):
             "Sensor '%s' has unexpected unit '%s'; %s", sensor_id, unit, action
         )
 
+    async def _async_external_refresh(self) -> None:
+        self._optimization_trigger_source = "external_load_changed"
+        await self.async_request_refresh()
+
     async def async_shutdown(self) -> None:
         """Clean up event tracking."""
+        self.external_loads.stop()
         for attr in (
             "_unsub_price",
             "_unsub_feed_in_price",
@@ -3208,14 +3264,6 @@ class OptimizationCoordinator(DataUpdateCoordinator):
                 len(resampled_prices) - len(step_durations_hours)
             )
 
-        # Compute absolute UTC start time for each schedule step so the chart
-        # can render correct timestamps regardless of when the sensor is read.
-        # Step 0 starts at the current optimizer run time (now_utc); subsequent
-        # steps start at the price-period boundaries from the sensor.
-        step_start_times_iso: list[str] = [now_utc.isoformat()]
-        for ts in price_start_times[1 : len(resampled_prices)]:
-            step_start_times_iso.append(ts.isoformat())
-
         # Absolute step windows, used to project every other series onto the
         # DP's own time grid. Step 0 runs from now to the next price boundary;
         # each later step spans one full price period.
@@ -3228,6 +3276,8 @@ class OptimizationCoordinator(DataUpdateCoordinator):
                 if step_starts
                 else now_utc
             )
+
+        step_start_times_iso = [instant.isoformat() for instant in step_starts]
 
         # Generate model forecast for price accuracy comparison. Always computed
         # when live prices are used, so users can compare prediction vs actual.
@@ -3341,6 +3391,29 @@ class OptimizationCoordinator(DataUpdateCoordinator):
             while len(pv_dc_forecast) < n_steps:
                 pv_dc_forecast.append(0.0)
 
+        load_plan = None
+        if self.external_loads.providers:
+            history = self.forecast_coordinator.consumption_model.matched_load_history
+            for idx, step_start in enumerate(step_starts):
+                matched_gross = history("gross", step_start)
+                if matched_gross is not None:
+                    consumption_forecast[idx] = matched_gross
+            load_plan = combine_loads(
+                consumption_forecast,
+                [
+                    (start, start + timedelta(hours=duration))
+                    for start, duration in zip(step_starts, step_durations_hours)
+                ],
+                self.external_loads.snapshot(now_utc),
+                history,
+            )
+            load_plan.policies[0] = max(
+                load_plan.policies[0],
+                self.external_loads.active_policy(),
+                key=POLICIES.index,
+            )
+            consumption_forecast = load_plan.total_kw
+
         # Derive feed-in predicted forecast for accuracy comparison.
         # Priority: own feed-in model → grid model × ratio.
         feed_in_price_forecast_model: list[float] | None = None
@@ -3431,8 +3504,11 @@ class OptimizationCoordinator(DataUpdateCoordinator):
             pv_dc_forecast,
             charge_eff_curve_override,
             discharge_eff_curve_override,
+            load_plan.peak_kw if load_plan else None,
+            load_plan.policies if load_plan else None,
         )
 
+        self._external_policy = load_plan.policies[0] if load_plan else "allow"
         self._last_result = result
         # The setpoints themselves are snapshotted further down, once the split
         # is known.
@@ -3446,7 +3522,11 @@ class OptimizationCoordinator(DataUpdateCoordinator):
             # Estimate from forecast data and battery state
             current_pv_kw = forecast_data.get("current_pv_kw", 0.0)
             current_dc_pv_kw = forecast_data.get("current_dc_pv_kw", 0.0)
-            current_consumption_kw = forecast_data.get("current_consumption_kw", 0.0)
+            current_consumption_kw = (
+                load_plan.total_kw[0]
+                if load_plan
+                else forecast_data.get("current_consumption_kw", 0.0)
+            )
             dc_pv_to_ac_kw = current_dc_pv_kw * DC_TO_AC_INVERTER_EFFICIENCY
             total_pv_kw = current_pv_kw + dc_pv_to_ac_kw
             current_grid = (
@@ -3484,6 +3564,19 @@ class OptimizationCoordinator(DataUpdateCoordinator):
             degradation_cost_per_kwh=degradation_cost_per_kwh,
             min_spread=min_spread,
         )
+
+        external_policy = self._current_external_policy()
+        if external_policy == "suspend":
+            effective_mode, effective_power = ACTION_IDLE, 0.0
+        elif external_policy == "no_discharge" and effective_mode in (
+            "zero_grid",
+            ACTION_DISCHARGING,
+        ):
+            effective_mode, effective_power = (
+                (ACTION_CHARGING, result.optimal_power_kw)
+                if result.optimal_power_kw > 0
+                else (ACTION_IDLE, 0.0)
+            )
 
         controller_schedule_w = (
             effective_power * 1000 if effective_mode != ACTION_IDLE else 0.0
@@ -3525,6 +3618,13 @@ class OptimizationCoordinator(DataUpdateCoordinator):
             dp_schedule_w=controller_schedule_w,
             mode=controller_mode,
         )
+
+        if (
+            external_policy != "allow"
+            and controller_mode == "zero_grid"
+            and not self._realtime_control_enabled
+        ):
+            controller_mode = ACTION_IDLE
 
         # Battery-controlled zero_grid: without our own real-time loop (no grid
         # power sensors, or zero-grid control switched off) a zero_grid step
@@ -3605,6 +3705,40 @@ class OptimizationCoordinator(DataUpdateCoordinator):
 
         return {
             "optimization_result": result,
+            **(
+                {
+                    "external_load_plan": load_plan,
+                    "external_decision_context": [
+                        {
+                            "mode": mode,
+                            "action_context": action_context(power, load - pv, policy),
+                            "policy": policy,
+                            "grid_charge_limit_kw": (
+                                None
+                                if not battery_config.max_grid_power_kw
+                                else grid_cap_charge_limit_w(
+                                    battery_config.max_grid_power_kw,
+                                    peak * 1000,
+                                    pv * 1000,
+                                )
+                                / 1000
+                            ),
+                            "soc_kwh": round(soc, 3),
+                        }
+                        for mode, policy, peak, pv, soc, power, load in zip(
+                            result.mode_schedule,
+                            load_plan.policies,
+                            load_plan.peak_kw,
+                            pv_forecast,
+                            result.soc_schedule_kwh,
+                            result.power_schedule_kw,
+                            load_plan.total_kw,
+                        )
+                    ],
+                }
+                if load_plan
+                else {}
+            ),
             "battery_state": battery_state,
             "per_battery_states": dict(self._per_battery_states),
             "control_action": control_action,

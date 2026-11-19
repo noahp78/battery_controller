@@ -1,0 +1,115 @@
+type: vertical-stack
+cards:
+  - type: custom:apexcharts-card
+    header:
+      show: true
+      title: Expected household consumption
+    graph_span: 24h
+    span:
+      start: hour
+    stacked: true
+    now:
+      show: true
+    all_series_config:
+      type: column
+      unit: kW
+      float_precision: 2
+    series:
+      - entity: &combined sensor.battery_controller_combined_load_forecast
+        name: Baseline
+        color: "#627b89"
+        data_generator: |
+          const attrs = entity.attributes;
+          return (attrs.step_start_times_iso ?? []).map((time, index) =>
+            [Date.parse(time), attrs.baseline_kw?.[index] ?? null]);
+      - entity: *combined
+        name: RoomMind
+        color: "#ae572b"
+        data_generator: |
+          const attrs = entity.attributes;
+          const values = attrs.providers?.["sensor.roommind_living_room_electricity_forecast"]?.applied_kw;
+          return (attrs.step_start_times_iso ?? []).map((time, index) =>
+            [Date.parse(time), values?.[index] ?? null]);
+      - entity: *combined
+        name: EVCC
+        color: "#2d6d90"
+        data_generator: |
+          const attrs = entity.attributes;
+          const values = attrs.providers?.["sensor.evcc_plan_data/1"]?.applied_kw;
+          return (attrs.step_start_times_iso ?? []).map((time, index) =>
+            [Date.parse(time), values?.[index] ?? null]);
+      - entity: *combined
+        name: Dishwasher
+        color: "#377d5c"
+        data_generator: |
+          const attrs = entity.attributes;
+          const values = attrs.providers?.["input_boolean.dishwasher_schedule_active"]?.applied_kw;
+          return (attrs.step_start_times_iso ?? []).map((time, index) =>
+            [Date.parse(time), values?.[index] ?? null]);
+  - type: custom:apexcharts-card
+    header:
+      show: true
+      title: Battery schedule and PV
+    graph_span: 24h
+    span:
+      start: hour
+    now:
+      show: true
+    yaxis:
+      - id: power
+        decimals: 1
+      - id: energy
+        opposite: true
+        decimals: 1
+    series:
+      - entity: &schedule sensor.battery_controller_schedule
+        name: Battery output
+        yaxis_id: power
+        type: column
+        unit: kW
+        data_generator: |
+          const attrs = entity.attributes;
+          return (attrs.step_start_times_iso ?? []).map((time, index) =>
+            [Date.parse(time), attrs.power_schedule_kw?.[index] ?? null]);
+      - entity: *schedule
+        name: PV
+        yaxis_id: power
+        unit: kW
+        data_generator: |
+          const attrs = entity.attributes;
+          return (attrs.step_start_times_iso ?? []).map((time, index) =>
+            [Date.parse(time), attrs.pv_forecast_kw?.[index] ?? null]);
+      - entity: *schedule
+        name: Battery state of charge
+        yaxis_id: energy
+        unit: kWh
+        data_generator: |
+          const attrs = entity.attributes;
+          return (attrs.step_start_times_iso ?? []).map((time, index) =>
+            [Date.parse(time), attrs.soc_schedule_kwh?.[index] ?? null]);
+  - type: custom:apexcharts-card
+    header:
+      show: true
+      title: Electricity tariffs
+    graph_span: 24h
+    span:
+      start: hour
+    now:
+      show: true
+    all_series_config:
+      curve: stepline
+      unit: €/kWh
+      float_precision: 3
+    series:
+      - entity: *schedule
+        name: Import
+        data_generator: |
+          const attrs = entity.attributes;
+          return (attrs.step_start_times_iso ?? []).map((time, index) =>
+            [Date.parse(time), attrs.grid_price_forecast?.[index] ?? null]);
+      - entity: *schedule
+        name: Export
+        data_generator: |
+          const attrs = entity.attributes;
+          return (attrs.step_start_times_iso ?? []).map((time, index) =>
+            [Date.parse(time), attrs.feed_in_price_forecast?.[index] ?? null]);

@@ -265,6 +265,20 @@ async def async_get_config_entry_diagnostics(
                 "terminal_shadow_price": data.get("shadow_price_eur_kwh"),
             }
 
+        if plan := data.get("external_load_plan"):
+            optimization_data["external_loads"] = {
+                "baseline_kw": plan.baseline_kw,
+                "total_kw": plan.total_kw,
+                "peak_kw": plan.peak_kw,
+                "policy": plan.policies,
+                # Entity IDs and user-supplied display names may identify the installation.
+                "providers": [
+                    {field: value for field, value in report.items() if field != "name"}
+                    for report in plan.providers.values()
+                ],
+                "decision_context": data.get("external_decision_context"),
+            }
+
         # Battery state at time of optimization
         battery_state = data.get("battery_state")
         if battery_state:
