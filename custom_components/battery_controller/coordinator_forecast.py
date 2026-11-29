@@ -39,6 +39,7 @@ from .const import (
     WEATHER_STALE_AFTER_MINUTES,
 )
 from .coordinator_weather import WeatherDataCoordinator
+from .external_loads import CONF_EXTERNAL_LOADS
 from .forecast_models import (
     ConsumptionForecastModel,
     NetLoadForecast,
@@ -194,6 +195,7 @@ class ForecastCoordinator(DataUpdateCoordinator):
             grid_export_sensors=config.get(CONF_GRID_EXPORT_SENSORS, []),
             gross_load_sensors=config.get(CONF_GROSS_LOAD_SENSORS, []),
             history_days=14,
+            flexible_providers=config.get(CONF_EXTERNAL_LOADS, []),
             base_consumption_kw=0.5,
             pv_production_sensors=reconstruction_pv_sensors,
             entry_id=config.get("entry_id"),

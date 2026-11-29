@@ -254,6 +254,8 @@ class ZeroGridController:
         current_battery_w: float,
         dp_schedule_w: float,
         mode: str,
+        min_target_w: float = float("-inf"),
+        max_target_w: float = float("inf"),
     ) -> dict[str, Any]:
         """Get the control action with all relevant information.
 
@@ -276,7 +278,11 @@ class ZeroGridController:
         )
 
         # Apply deadband
-        final_target_w = self.apply_deadband(raw_target_w)
+        bounded_target_w = clamp(raw_target_w, min_target_w, max_target_w)
+        final_target_w = clamp(
+            self.apply_deadband(bounded_target_w), min_target_w, max_target_w
+        )
+        final_target_w = self._apply_soc_limits(final_target_w, current_soc_kwh)
 
         # Update last target for next deadband calculation
         self._last_target_w = final_target_w

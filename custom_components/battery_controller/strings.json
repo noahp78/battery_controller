@@ -311,6 +311,57 @@
       "abort": {
         "reconfigure_successful": "PV array updated successfully."
       }
+    },
+    "external_load": {
+      "entry_type": "External load forecast",
+      "flow_title": "External load forecast",
+      "initiate_flow": {
+        "user": "External load forecast",
+        "reconfigure": "External load forecast"
+      },
+      "step": {
+        "user": {
+          "title": "External load forecast",
+          "data": {
+            "name": "Name",
+            "source": "Source entity",
+            "enabled": "Enabled",
+            "kind": "Provider type",
+            "policy": "Battery discharge policy",
+            "expected_kw": "Expected electrical power (kW)",
+            "interval_minutes": "Nominal interval (minutes)",
+            "max_age_minutes": "Maximum age (minutes)",
+            "history": "Historical consumption",
+            "energy_sensor": "Dedicated energy meter",
+            "historical_kw": "Estimated historical power (kW)",
+            "adapter": "Adapter settings"
+          }
+        },
+        "reconfigure": {
+          "title": "External load forecast",
+          "data": {
+            "name": "Name",
+            "source": "Source entity",
+            "enabled": "Enabled",
+            "kind": "Provider type",
+            "policy": "Battery discharge policy",
+            "expected_kw": "Expected electrical power (kW)",
+            "interval_minutes": "Nominal interval (minutes)",
+            "max_age_minutes": "Maximum age (minutes)",
+            "history": "Historical consumption",
+            "energy_sensor": "Dedicated energy meter",
+            "historical_kw": "Estimated historical power (kW)",
+            "adapter": "Adapter settings"
+          }
+        }
+      },
+      "error": {
+        "invalid_load": "Check the source, historical mode and adapter settings.",
+        "duplicate_load": "This source or dedicated energy meter is already configured."
+      },
+      "abort": {
+        "reconfigure_successful": "Settings saved."
+      }
     }
   },
   "entity": {
@@ -386,6 +437,9 @@
       },
       "pv_array_calibration": {
         "name": "PV Forecast Correction"
+      },
+      "external_load_forecast": {
+        "name": "Combined load forecast"
       }
     },
     "number": {
@@ -428,6 +482,23 @@
       },
       "use_max_power": {
         "name": "Use Maximum Power Suggested"
+      }
+    }
+  },
+  "selector": {
+    "external_load_choices": {
+      "options": {
+        "sensor": "Forecast sensor",
+        "evcc": "EVCC",
+        "appliance": "Scheduled appliance",
+        "allow": "Allow",
+        "no_discharge": "Block discharge",
+        "suspend": "Hold battery setpoint at zero",
+        "included": "Included, unknown share",
+        "excluded": "Outside historical input",
+        "measured": "Separately measured",
+        "estimated": "Manually estimated",
+        "learned_idle": "Learn from idle hours"
       }
     }
   }

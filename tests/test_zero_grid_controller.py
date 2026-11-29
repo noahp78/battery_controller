@@ -487,3 +487,17 @@ def test_soc_limit_stop_is_not_held_by_the_deadband(battery_config):
     )
 
     assert action["target_power_w"] == 0.0
+
+
+def test_deadband_cannot_restore_discharge_at_minimum_soc(controller, battery_config):
+    """An old discharge target must not survive a small charge request at min SoC."""
+    controller.reset_setpoint(-20.0)
+    result = controller.get_control_action(
+        current_grid_w=-30 / controller.config.loop_gain,
+        current_soc_kwh=battery_config.min_soc_kwh,
+        current_battery_w=0.0,
+        dp_schedule_w=0.0,
+        mode="zero_grid",
+    )
+    assert result["target_power_w"] == 0.0
+    assert controller.last_target_w == 0.0

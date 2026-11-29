@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+from math import isfinite
 from datetime import UTC, datetime, timedelta
 from typing import Any
 
@@ -19,6 +20,9 @@ from .helpers import (
     calculate_pv_forecast,
     price_unit_scale,
 )
+
+from .external_loads import LoadProvider
+from .load_history import activity_history, read_activity_history, valid_sample
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -178,12 +182,27 @@ class ConsumptionForecastModel:
         battery_charge_sensors: list[str] | None = None,
         battery_discharge_sensors: list[str] | None = None,
         gross_load_sensors: list[str] | None = None,
+        flexible_providers: list[LoadProvider] | None = None,
     ):
         """Initialize consumption forecast model."""
         self.hass = hass
         self.grid_import_sensors = grid_import_sensors or []
         self.grid_export_sensors = grid_export_sensors or []
         self.gross_load_sensors = gross_load_sensors or []
+        self._flexible_energy_sensors = {
+            provider.energy_sensor
+            for provider in flexible_providers or []
+            if provider.enabled
+            and provider.history == "measured"
+            and provider.energy_sensor
+        }
+        self._activity_providers = [
+            provider
+            for provider in flexible_providers or []
+            if provider.enabled and provider.history == "learned_idle"
+        ]
+        self._matched_history: dict[tuple[int, int], dict[str, float]] = {}
+        self._activity_history: dict[tuple[int, bool], dict[str, float]] = {}
         self.history_days = history_days
         self.base_consumption_kw = base_consumption_kw
         self.pv_production_sensors = pv_production_sensors or []
@@ -268,6 +287,7 @@ class ConsumptionForecastModel:
                     start_dt = parsed
                 return start_dt, float(value)
 
+            gross_rows = [(stats.get(sensor, []), "change") for sensor in all_sensors]
             positive = self.gross_load_sensors if measured else self.grid_import_sensors
             for sensor_id in positive:
                 for stat in stats.get(sensor_id, []):
@@ -301,6 +321,7 @@ class ConsumptionForecastModel:
                     {"change"},
                 )
                 for sensor_id in self.pv_production_sensors:
+                    gross_rows.append((pv_stats.get(sensor_id, []), "change"))
                     for stat in pv_stats.get(sensor_id, []):
                         result = _ts_and_value(stat, "change")
                         if result:
@@ -335,6 +356,7 @@ class ConsumptionForecastModel:
                             None,
                             {"mean"},
                         )
+                        gross_rows.append((pv_stats.get(pv_entity_id, []), "mean"))
                         for stat in pv_stats.get(pv_entity_id, []):
                             result = _ts_and_value(stat, "mean")
                             if result:
@@ -383,6 +405,9 @@ class ConsumptionForecastModel:
                     None,
                     {"change"},
                 )
+                gross_rows.extend(
+                    (battery_stats.get(sensor, []), "change") for sensor in battery_ids
+                )
                 # Both are non-negative cumulative counters; clamp so a bogus
                 # negative change cannot flip the correction's direction.
                 for sensor_id in self.battery_discharge_sensors:
@@ -413,6 +438,94 @@ class ConsumptionForecastModel:
                     "as household consumption. Set the charged and discharged sensors "
                     "on each battery to fix this."
                 )
+
+            if self._flexible_energy_sensors or self._activity_providers:
+                try:
+                    recorder = get_instance(self.hass)
+                    flexible = (
+                        await recorder.async_add_executor_job(
+                            statistics_during_period,
+                            self.hass,
+                            start_time,
+                            end_time,
+                            self._flexible_energy_sensors,
+                            "hour",
+                            {"energy": "kWh"},
+                            {"change"},
+                        )
+                        if self._flexible_energy_sensors
+                        else {}
+                    )
+                    readings = {
+                        sensor: dict(
+                            sample
+                            for stat in flexible.get(sensor, [])
+                            if (sample := _ts_and_value(stat, "change")) is not None
+                        )
+                        for sensor in self._flexible_energy_sensors
+                    }
+                    complete = set(hourly_net)
+                    for rows, field in gross_rows:
+                        complete.intersection_update(
+                            sample[0]
+                            for stat in rows
+                            if (sample := _ts_and_value(stat, field)) is not None
+                            and isfinite(sample[1])
+                            and sample[1] >= 0.0
+                        )
+                    for meter in readings.values():
+                        complete.intersection_update(meter)
+                    good = {
+                        instant: hourly_net[instant]
+                        for instant in complete
+                        if valid_sample(
+                            hourly_net[instant],
+                            [meter[instant] for meter in readings.values()],
+                            MAX_PLAUSIBLE_CONSUMPTION_KW,
+                        )
+                    }
+                    buckets: dict[tuple[int, int], list[dict[str, float]]] = {}
+                    if readings:
+                        for instant, gross in good.items():
+                            local = dt_util.as_local(instant)
+                            buckets.setdefault(
+                                (local.hour, local.weekday()), []
+                            ).append(
+                                {
+                                    "gross": gross,
+                                    **{
+                                        sensor: meter[instant]
+                                        for sensor, meter in readings.items()
+                                    },
+                                }
+                            )
+                    self._matched_history = {
+                        key: {
+                            field: sum(row[field] for row in samples) / len(samples)
+                            for field in samples[0]
+                        }
+                        for key, samples in buckets.items()
+                        if len(samples) >= self._SEASONAL_MIN_SAMPLES
+                    }
+                    if self._activity_providers:
+                        states = await read_activity_history(
+                            self.hass,
+                            recorder,
+                            self._activity_providers,
+                            start_time,
+                            end_time,
+                        )
+                        self._activity_history = activity_history(
+                            good,
+                            readings,
+                            states,
+                            {
+                                p.key: p.expected_kw or 1.0
+                                for p in self._activity_providers
+                            },
+                        )
+                except Exception as err:
+                    _LOGGER.debug("Could not separate external load history: %s", err)
 
             # Group by (hour, day_of_week) and also (hour, day_of_week, season).
             # Convert to local time so the pattern aligns with the local-time
@@ -494,6 +607,14 @@ class ConsumptionForecastModel:
             _LOGGER.debug("Recorder not available for consumption pattern")
         except Exception as err:
             _LOGGER.warning("Failed to update consumption pattern: %s", err)
+
+    def matched_load_history(self, field: str, instant: datetime) -> float | None:
+        """Read consumption or a dedicated meter from the same historical sample set."""
+        local = dt_util.as_local(instant)
+        estimate = self._activity_history.get((local.hour, local.weekday() >= 5))
+        if estimate is not None:
+            return estimate.get(field)
+        return self._matched_history.get((local.hour, local.weekday()), {}).get(field)
 
     def forecast(
         self,

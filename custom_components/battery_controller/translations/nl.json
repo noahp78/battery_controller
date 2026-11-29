@@ -311,6 +311,57 @@
       "abort": {
         "reconfigure_successful": "PV array succesvol bijgewerkt."
       }
+    },
+    "external_load": {
+      "entry_type": "Externe verbruiksprognose",
+      "flow_title": "Externe verbruiksprognose",
+      "initiate_flow": {
+        "user": "Externe verbruiksprognose",
+        "reconfigure": "Externe verbruiksprognose"
+      },
+      "step": {
+        "user": {
+          "title": "Externe verbruiksprognose",
+          "data": {
+            "name": "Naam",
+            "source": "Bronentiteit",
+            "enabled": "Ingeschakeld",
+            "kind": "Brontype",
+            "policy": "Ontlaadbeleid",
+            "expected_kw": "Verwacht vermogen (kW)",
+            "interval_minutes": "Nominaal interval (minuten)",
+            "max_age_minutes": "Maximale leeftijd (minuten)",
+            "history": "Historisch verbruik",
+            "energy_sensor": "Afzonderlijke energiemeter",
+            "historical_kw": "Geschat historisch vermogen (kW)",
+            "adapter": "Adapterinstellingen"
+          }
+        },
+        "reconfigure": {
+          "title": "Externe verbruiksprognose",
+          "data": {
+            "name": "Naam",
+            "source": "Bronentiteit",
+            "enabled": "Ingeschakeld",
+            "kind": "Brontype",
+            "policy": "Ontlaadbeleid",
+            "expected_kw": "Verwacht vermogen (kW)",
+            "interval_minutes": "Nominaal interval (minuten)",
+            "max_age_minutes": "Maximale leeftijd (minuten)",
+            "history": "Historisch verbruik",
+            "energy_sensor": "Afzonderlijke energiemeter",
+            "historical_kw": "Geschat historisch vermogen (kW)",
+            "adapter": "Adapterinstellingen"
+          }
+        }
+      },
+      "error": {
+        "invalid_load": "Controleer de bron, historische modus en adapterinstellingen.",
+        "duplicate_load": "Deze bron of energiemeter is al gekoppeld."
+      },
+      "abort": {
+        "reconfigure_successful": "Instellingen opgeslagen."
+      }
     }
   },
   "entity": {
@@ -386,6 +437,9 @@
       },
       "pv_array_calibration": {
         "name": "Correctie PV-voorspelling"
+      },
+      "external_load_forecast": {
+        "name": "Gecombineerde verbruiksprognose"
       }
     },
     "number": {
@@ -428,6 +482,23 @@
       },
       "use_max_power": {
         "name": "Gebruik Maximale Energie Voorgesteld"
+      }
+    }
+  },
+  "selector": {
+    "external_load_choices": {
+      "options": {
+        "sensor": "Prognosesensor",
+        "evcc": "EVCC",
+        "appliance": "Apparaat",
+        "allow": "Toestaan",
+        "no_discharge": "Niet ontladen",
+        "suspend": "Batterij pauzeren",
+        "included": "Inbegrepen, onbekend aandeel",
+        "excluded": "Buiten de historische meting",
+        "measured": "Afzonderlijk gemeten",
+        "estimated": "Handmatig geschat",
+        "learned_idle": "Leren uit inactieve uren"
       }
     }
   }

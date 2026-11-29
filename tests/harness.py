@@ -38,6 +38,8 @@ _OPTIMIZER_ARGS = (
     "pv_dc",
     "charge_eff_curve_override",
     "discharge_eff_curve_override",
+    "external_peak_load_kw",
+    "external_policies",
 )
 
 
